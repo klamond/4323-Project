@@ -1,6 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import time
+import itertools as ti
 
 # Camera used -> https://www.robotshop.com/products/yahboom-yahboom-usb-industrial-ai-vision-camera-separate-camera?qd=f3c1473128dc16999d6625ff76df9b67
 # Alternative option -> https://iflightrc.shop/products/racecam-mini-night-camera?v_id=variant_01KS6BBN1H4M5PK5X08CNQ18Q9
@@ -39,6 +40,97 @@ class camera:
         self.variance = variance
         self.zref = zref
 
+class gains:
+    def __init__(self, kpx, kdx, kpy, kdy, kpz, kdz, kpyaw, kdyaw, kproll, kdroll, kppitch, kdpitch):
+        # Outer loop 
+        self.kpx = kpx
+        self.kdx = kdx
+        self.kpy = kpy
+        self.kdy = kdy
+        self.kpz = kpz
+        self.kdz = kdz
+
+        # Inner loop 
+        self.kpyaw = kpyaw
+        self.kdyaw = kdyaw
+        self.kproll = kproll
+        self.kdroll = kdroll
+        self.kppitch = kppitch
+        self.kdpitch = kdpitch
+
+class waypoints:
+    def __init__(self, state: list, cam: camera, maxheight: int, room: workspace, overlap: int):
+        self.state = state
+        
+        self.cam = cam
+        self.maxheight = maxheight
+        self.overlap = overlap #meters
+        self.room = room
+
+        self.desired = (room.x_dim, room.y_dim)
+
+        self.calcWP()
+
+    def calcWP(self):
+        xinit = self.state[8]
+        yinit = self.state[10]
+
+        fov_x, fov_y = calcfield(self.cam, self.maxheight)
+
+        step = self.room.res  # or e.g. 0.1 for finer precision
+        x_vals = np.arange(0, fov_x / 2, step)
+        prb = vis_confidence(x_vals, 0, self.maxheight, self.cam)
+
+        for k in zip(x_vals, prb):
+            if k[1] < 0.95:
+                halff_fov = k[0]
+
+        x_sep = halff_fov - self.overlap -5
+
+        calculated_x = (xinit + x * x_sep for x in ti.count())
+        calculated_y = (0 if (y % 2) else self.room.y_dim for y in ti.count()) #might have to make this a bit more scaleable, let the qr pick up where it left off
+
+        x_lst = list(ti.takewhile((lambda x : x < self.room.x_dim), calculated_x))
+        #y_lst = list(ti.islice(calculated_y, len(x_lst)))
+        #lambda takes inputs before colon and returns expression after
+        
+        pointstmp = []
+        y_max = self.room.y_dim
+        for i, x_val in enumerate(x_lst):
+            #parametrized
+            if i % 2 == 0: #even
+                yi, yf = 0, y_max #gets next element form the list
+            else:
+                yi, yf = y_max, 0
+
+            pointstmp.append((x_val, yi))
+            pointstmp.append((x_val, yf))
+
+            if i + 1 < len(x_lst):
+                pointstmp.append((x_lst[i + 1], yf))
+
+        self.points = pointstmp
+
+        for px, py in self.points:
+            print(f"{float(px)},{float(py)}")
+
+    def next(self, tol = 2):
+        xnow = self.state[8]
+        ynow = self.state[10]
+
+        fallback = (self.room.x_dim, self.room.y_dim)
+
+        # if self.points == []:
+        #     return fallback
+
+        xtarget, ytarget = self.points[0]
+
+        if (abs(xnow - xtarget) < tol) and abs(ynow - ytarget) < tol:
+            self.points.pop(0)
+            if self.points == []:
+                return None
+            # has reached the desired position
+        return self.points[0]
 
 def body2NED(yaw, pitch, roll, vector_body):
 
@@ -137,7 +229,6 @@ def update_A(stateVectorX, input, motionParams, omega_r): # takes in a x_dot aki
     result = np.array([phi_dot, phi_2dot, theta_dot, theta_2dot, psi_dot, psi_2dot, z_dot, z_2dot, x_dot, x_2dot, y_dot, y_2dot]).T
 
     return result[0] if single else result
-    
 
 
 def jacobian(x, u, params, omega_r):
@@ -223,6 +314,12 @@ def EKF(x_est, P, u, measurement, Q, R, H, params, omega_r, dt):
 
     return x_new, S_new
 
+def calcfield(camera_c, height_arg):
+    field_xdirec = 2*height_arg*np.tan(np.deg2rad(camera_c.fovx)/2) #how many meters the camera can see in the horizontal direction, ect.
+    field_ydirec = 2*height_arg*np.tan(np.deg2rad(camera_c.fovy)/2)
+    return (field_xdirec, field_ydirec)
+
+
 
 def camera_ft(state_vec, workspace_c, camera_c):
     """Camera footprint size and probablility calculator. Rectangular footprint"""
@@ -235,8 +332,7 @@ def camera_ft(state_vec, workspace_c, camera_c):
 
     # Calculate relative local field, then superimpose that onto the workspace
 
-    field_x = 2*height*np.tan(np.deg2rad(camera_c.fovx)/2) #how many meters the camera can see in the horizontal direction, ect.
-    field_y = 2*height*np.tan(np.deg2rad(camera_c.fovy)/2) 
+    field_x, field_y = calcfield(camera_c, height)
 
     halfx = int(field_x/2)
     halfy = int(field_y/2)
@@ -264,6 +360,8 @@ def camera_ft(state_vec, workspace_c, camera_c):
     y_world = y_rot + y_pos
     
     prb = vis_confidence(xvv, yvv, height, camera_c) #calculates confidence for each cell, a confidence map for the relative frame
+
+
     
     ix = np.rint((x_world) / workspace_c.res).astype(np.int32)
     iy = np.rint((y_world) / workspace_c.res).astype(np.int32)
@@ -271,6 +369,8 @@ def camera_ft(state_vec, workspace_c, camera_c):
     valid = (ix >= 0) & (ix < workspace_c.nx) & (iy >= 0) & (iy < workspace_c.ny) #finds the cells that are valid, so we dont add up a bunch of 0s
 
     np.maximum.at(workspace_c.confidence, (ix[valid], iy[valid]), prb[valid]) # Max fusion, as required by the assignment
+
+    return halfx #separation for camera
 
 
 def controller(xd, yd, zd, yawd, states, params, GAINS):
@@ -285,9 +385,13 @@ def controller(xd, yd, zd, yawd, states, params, GAINS):
     u1 = params['m'] * (params['g'] - (GAINS.kpz * (zd - states[6]) - GAINS.kdz * states[7]))
     u2 = params['i_xx'] * (GAINS.kproll * (rolld - states[0]) - GAINS.kdroll * states[1])
     u3 = params['i_yy'] * (GAINS.kppitch * (pitchd - states[2]) - GAINS.kdpitch * states[3])
-     u4 = params['i_zz'] * (GAINS.kpyaw * np.arctan2(np.sin(yawd - states[4]), np.cos(yawd - states[4])) - GAINS.kdyaw * states[5])
+    u4 = params['i_zz'] * (GAINS.kpyaw * np.arctan2(np.sin(yawd - states[4]), np.cos(yawd - states[4])) - GAINS.kdyaw * states[5])
 
     return np.array([u1, u2, u3, u4])
+
+
+# "just use claude" - H. Li (2026)
+
 
 start_time = time.time()
     
@@ -305,26 +409,6 @@ params = {
     'k_m' : 9e-7, #moment/drag coeff
 }
 
-class gains:
-    def __init__(self, kpx, kdx, kpy, kdy, kpz, kdz, kpyaw, kdyaw, kproll, kdroll, kppitch, kdpitch):
-        # Outer loop 
-        self.kpx = kpx
-        self.kdx = kdx
-        self.kpy = kpy
-        self.kdy = kdy
-        self.kpz = kpz
-        self.kdz = kdz
-
-        # Inner loop 
-        self.kpyaw = kpyaw
-        self.kdyaw = kdyaw
-        self.kproll = kproll
-        self.kdroll = kdroll
-        self.kppitch = kppitch
-        self.kdpitch = kdpitch
-
-
-
 
 initial_cnds = {
     'roll' : 0, # in radians
@@ -333,25 +417,25 @@ initial_cnds = {
     'pitch_d' : 0,
     'yaw' : 0,
     'yaw_d' : 0,
-    'z' : 10,
+    'z' : 15,
     'z_d' : 0,
-    'x' : 200,
+    'x' : 0,
     'x_d' : 0,
-    'y' : 200,
+    'y' : 0,
     'y_d' : 0,
 }
     #test
-xd = 250
-yd = 250
-zd = 10
-yawd = np.deg2rad(275)
 
+
+#yawd = np.deg2rad(275)
+
+yawd = 0
 
 # I/O, interface with objects
 
 C1 = camera(fovx=81.8, fovy=66, variance=10, zref=15)
-W1 = workspace(500, 500, lambda x : (x*0.04)**2, lambda y : - (y*0.04)**2, 1)
-GAINS = gains(kpx=1.058, kdx=2.543, kpy=0.987, kdy=1.391, kpz=28.013, kdz=14.465, kpyaw=150.0, kdyaw=17.146, kproll=150.0, kdroll=17.146, kppitch=150.0, kdpitch=17.146)
+W1 = workspace(240, 180, lambda x : (x*0.04)**2, lambda y : - (y*0.04)**2, 4)
+GAINS = gains(kpx=3, kdx=7, kpy=3, kdy=7, kpz=28.013, kdz=14.465, kpyaw=150.0, kdyaw=17.146, kproll=150.0, kdroll=17.146, kppitch=150.0, kdpitch=17.146)
 
 # Initial state estimation uncertainty, initial Sigma
 P = np.eye(12) * 0.1
@@ -381,7 +465,9 @@ omegaR = 0
 # Values from camera datasheet
 zref = 10 #idk wtf this means, its the designed altitude
 
-timeArr = np.arange(0, 15, dt) # (ti, tf, dt). Makes an array of time values
+durationSeconds = 800
+
+timeArr = np.arange(0, durationSeconds, dt) # (ti, tf, dt). Makes an array of time values
 
 # replaced by x_true (the actual drone state in your simulation) and x_est (the drone state estimated by the EKF).
 # x = np.array(list(initial_cnds.values()))
@@ -399,10 +485,25 @@ x_est_log = np.zeros((len(timeArr), 12))
 # Use positive hover thrust for initial control input
 u = np.array([params['m'] * params['g'], 0, 0, 0]) # Control this
 
+wp = waypoints(x_est, C1, 15, W1, 2)
+zd = 15
 
+stepsdone = len(timeArr) #counter-intuitive but we change it later
 
 for t in range(len(timeArr)):
+    
+    wp.state = x_est # makes it so the waypoints can track the state
 
+    target = wp.next()
+
+    if target is None: # is checks if the two objects point to the same memory location
+        print(f"Simulation finisihed early, quadrotor took {timeArr[t]} seconds")
+        stepsdone = t
+        break;
+    else:
+        xd, yd = target
+
+    
 
     u = controller(xd, yd, zd, yawd, x_est, params, GAINS)
 
@@ -437,14 +538,16 @@ for t in range(len(timeArr)):
     #create grid around x, + 50% FOV to either side
 
 
+x_true_log = x_true_log[:stepsdone] # cuts down the arrays
+x_est_log = x_est_log[:stepsdone]
+
+
 total_time = time.time() - start_time
 avg_conf = np.mean(W1.confidence)
 
 
 print(f"Average Confidence: {avg_conf}")
 print(f"Simulation took {total_time} seconds")
-
-#plt.plot(xvv,yvv, marker='.', color='k', linestyle='none')
 
 
 plt.figure()
@@ -455,6 +558,7 @@ plt.axis('scaled')
 plt.title('Confidence Function')
 plt.xlabel('X-Position')
 plt.ylabel('Y-Position')
+plt.show()
 
 
 # plt.figure() # Terrain Map
@@ -465,37 +569,5 @@ plt.ylabel('Y-Position')
 # plt.xlabel('X-Position')
 # plt.ylabel('Y-Position')
 # plt.savefig('contwrk.png', dpi = 600)
-
-
-
-# Actual X-position agaisnt the EKF estimate
-plt.figure()
-
-plt.plot(timeArr, x_true_log[:, 8], label="Actual X-position")
-plt.plot(timeArr, x_est_log[:, 8], "--", label="EKF Estimate")
-
-plt.xlabel("Time (s)")
-plt.ylabel("X-position (m)")
-plt.title("EKF Position Estimation")
-plt.legend()
-plt.grid(True)
-
-# plt.show()
-
-# Relative estimation error
-error_x = x_true_log[:, 8] - x_est_log[:, 8]
-
-plt.figure()
-plt.plot(timeArr, error_x)
-plt.xlabel("Time (s)")
-plt.ylabel("X-position error (m)")
-plt.title("EKF Estimation Error")
-plt.grid(True)
-
-
-plt.figure()
-plt.plot(x_true_log[:, 8], x_true_log[:, 10])
-plt.title("X-Y graph")
-plt.show()
 
 
