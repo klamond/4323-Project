@@ -35,14 +35,22 @@ class workspace:
         self.zz = z_vals.reshape(self.ny, self.nx).T
 
         vis_factor = df['visual_factor'].to_numpy(dtype = float)
-        self.visualFactor = vis_factor.reshape(self.nx, self.ny)
+        self.visualFactor = vis_factor.reshape(self.ny, self.nx).T
          
-        self.landClass = df['land_class'].to_numpy().reshape(self.nx, self.ny)
+        self.landClass = df['land_class'].to_numpy().reshape(self.ny, self.nx)
 
         self.relDist = np.zeros((self.nx, self.ny))
-        self.shannonCov = np.zeros((self.nx, self.ny))
 
-        self.ignoreThis = 0
+        self.ignoreThis = 0 # an imaginary line that tells the quadrotor which space has to be traversed
+
+        self.initialEntropy = np.sum(self.shannonGrid())
+
+    def shannonGrid(self):
+        p = np.clip(self.confidence, 1e-9, 1 - 1e-9)
+        h = -p * np.log2(p)-(1-p)*np.log2(1-p)
+        return h
+
+# i genuinley have no idea what to do with objects_private
 
 class camera:
 
@@ -197,6 +205,12 @@ class waypoints:
             # has reached the desired position
             reached = self.points.pop(0)
             print(f"Reached {int(reached[0])}, {int(reached[1])}")
+            totalEntropy = np.sum(W1.shannonGrid()) # not the cleanest implementation, but it gets the job done
+            entropyReduction = abs(totalEntropy - W1.initialEntropy)
+
+            print(f"Entropy Reduction: {entropyReduction}")
+
+
             if not self.points:
                 self.replan()
         return self.points[0] if self.points != ["end"] else None
@@ -396,7 +410,7 @@ def calcfield(camera_c, height_arg):
 
 
 
-def camera_ft(state_vec, workspace_c: workspace, camera_c):
+def camera_ft(state_vec, workspace_c: workspace, camera_c, covariance):
     """Camera footprint size and probablility calculator. Rectangular footprint"""
     # Note: do NOT try to factor pitch & roll into implementation.
 
@@ -415,7 +429,7 @@ def camera_ft(state_vec, workspace_c: workspace, camera_c):
     xvals = np.arange(-halfx, +halfx, workspace_c.res)
     yvals = np.arange(-halfy, +halfy, workspace_c.res)
 
-    xvv, yvv = np.meshgrid(xvals, yvals)
+    xvv, yvv = np.meshgrid(xvals, yvals, indexing = 'ij')
 
     c_yaw = np.cos(yaw)
     s_yaw = np.sin(yaw)
@@ -434,6 +448,8 @@ def camera_ft(state_vec, workspace_c: workspace, camera_c):
     x_world = x_rot + x_pos
     y_world = y_rot + y_pos
     
+    
+    pose_mod = 1 / (1 + (covariance[6,6] + covariance[8,8] + covariance [10,10])) #camera pose error propagation
     prb = vis_confidence(xvv, yvv, height, camera_c) #calculates confidence for each cell, a confidence map for the relative frame
 
     
@@ -513,7 +529,7 @@ yawd = 0
 
 # I/O, interface with objects
 
-C1 = camera(fovx=81.8, fovy=66, variance=30, zref=15)
+C1 = camera(fovx=81.8, fovy=66, variance=30, zref=35)
 W1 = workspace(240, 180, "terrain.csv", 2)
 GAINS = gains(kpx=3, kdx=7, kpy=3, kdy=7, kpz=28.013, kdz=14.465, kpyaw=150.0, kdyaw=17.146, kproll=150.0, kdroll=17.146, kppitch=150.0, kdpitch=17.146)
 
@@ -563,8 +579,10 @@ x_est_log = np.zeros((len(timeArr), 12))
 # Use positive hover thrust for initial control input
 u = np.array([params['m'] * params['g'], 0, 0, 0]) # Control this
 
-wp = waypoints(x_est, C1, 15, W1, 2)
-zd = 15
+zd = 35
+
+wp = waypoints(x_est, C1, zd, W1, 2)
+
 
 stepsdone = len(timeArr) #counter-intuitive but we change it later
 
@@ -604,7 +622,8 @@ for t in range(len(timeArr)):
     )
 
 
-    camera_ft(x_est, W1, C1)
+
+    camera_ft(x_est, W1, C1, P)
 
 
     
