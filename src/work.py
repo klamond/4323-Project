@@ -1,7 +1,9 @@
+
 import numpy as np
 import matplotlib.pyplot as plt
 import time
 import itertools as ti
+import pandas as pd
 
 # Camera used -> https://www.robotshop.com/products/yahboom-yahboom-usb-industrial-ai-vision-camera-separate-camera?qd=f3c1473128dc16999d6625ff76df9b67
 # Alternative option -> https://iflightrc.shop/products/racecam-mini-night-camera?v_id=variant_01KS6BBN1H4M5PK5X08CNQ18Q9
@@ -9,28 +11,38 @@ import itertools as ti
 
 class workspace:
     
-    def __init__(self, x_dim, y_dim, x_func, y_func, res): #initialization function
+    def __init__(self, x_dim, y_dim, file: str, res): #initialization function
 
         self.x_dim = x_dim
         self.y_dim = y_dim
-        self.x_func = x_func # function that CONTAINS x, ect.
-        self.y_func = y_func # use lambda statents in workspace defn.
         self.res = res
 
         # Everything within the object is computed
         # All relevant data should be contained in object for easy acess
 
-
+        df = pd.read_csv(file)
         # nx/ny signfies the number of grid cells.
         self.nx = int(x_dim / self.res)
         self.ny = int(y_dim / self.res)
         self.confidence = np.ones((self.nx, self.ny), dtype = float) * 0.5 # Confidence starts at 0.5
+        self.confidenceVisFactor = self.confidence.copy()
+        self.xc = np.arange(0, x_dim, self.res)
 
-        self.xc = np.arange(0, x_dim, self.res) 
         self.yc = np.arange(0, y_dim, self.res)
         self.xx, self.yy = np.meshgrid(self.xc,self.yc, indexing = 'ij')
-        self.zz = self.x_func(self.xx) + self.y_func(self.yy) # Store height map within object
+        z_vals = df['dsm_m'].to_numpy(dtype = float)
+        # self.zz = np.zeros((self.nx, self.ny), dtype = float)
+        self.zz = z_vals.reshape(self.ny, self.nx).T
 
+        vis_factor = df['visual_factor'].to_numpy(dtype = float)
+        self.visualFactor = vis_factor.reshape(self.nx, self.ny)
+         
+        self.landClass = df['land_class'].to_numpy().reshape(self.nx, self.ny)
+
+        self.relDist = np.zeros((self.nx, self.ny))
+        self.shannonCov = np.zeros((self.nx, self.ny))
+
+        self.ignoreThis = 0
 
 class camera:
 
@@ -69,36 +81,48 @@ class waypoints:
 
         self.desired = (room.x_dim, room.y_dim)
 
-        self.calcWP()
+        self.replan(first = True)
 
-    def calcWP(self):
-        xinit = self.state[8]
-        yinit = self.state[10]
-
+    def findSepX(self):
         fov_x, fov_y = calcfield(self.cam, self.maxheight)
 
         step = self.room.res  # or e.g. 0.1 for finer precision
         x_vals = np.arange(0, fov_x / 2, step)
         prb = vis_confidence(x_vals, 0, self.maxheight, self.cam)
+        
+        halff_fov = 0
 
         for k in zip(x_vals, prb):
             if k[1] < 0.95:
                 halff_fov = k[0]
+                break
 
-        x_sep = halff_fov - self.overlap -5
+        x_sep = max(halff_fov, self.room.res) #returns the highest argument
 
+        return x_sep
+        
+
+    def calcWP(self):
+        xinit = self.state[8]
+        yinit = self.state[10]
+
+        x_sep = self.findSepX()
+
+        y_max = self.room.y_dim
+        
+        startTop = 0
+                  
         calculated_x = (xinit + x * x_sep for x in ti.count())
         calculated_y = (0 if (y % 2) else self.room.y_dim for y in ti.count()) #might have to make this a bit more scaleable, let the qr pick up where it left off
+                
+        x_lst = list(ti.takewhile((lambda x : x < self.room.x_dim + 5), calculated_x))
 
-        x_lst = list(ti.takewhile((lambda x : x < self.room.x_dim), calculated_x))
-        #y_lst = list(ti.islice(calculated_y, len(x_lst)))
-        #lambda takes inputs before colon and returns expression after
-        
+                
         pointstmp = []
-        y_max = self.room.y_dim
+
         for i, x_val in enumerate(x_lst):
             #parametrized
-            if i % 2 == 0: #even
+            if (i) % 2 == 0: #even
                 yi, yf = 0, y_max #gets next element form the list
             else:
                 yi, yf = y_max, 0
@@ -106,15 +130,56 @@ class waypoints:
             pointstmp.append((x_val, yi))
             pointstmp.append((x_val, yf))
 
-            if i + 1 < len(x_lst):
-                pointstmp.append((x_lst[i + 1], yf))
+                
 
         self.points = pointstmp
 
-        for px, py in self.points:
-            print(f"{float(px)},{float(py)}")
+        print(f"Next target: {pointstmp[0][0]},{pointstmp[0][1]}")
+
+    def replan(self, first: bool = False):
+        # Adaptive path planning, entropy reduction
+        xinit = self.state[8]
+        yinit = self.state[10]
+
+        x_sep = self.findSepX()
+        x_sep = 0 # set to 0 for now, use purley the goto information for planning
+
+        y_max = self.room.y_dim
+
+        if first:
+            self.points = [(xinit, 0), (xinit, y_max)]
+            return
+
+
+        cols_underexposed = np.where(self.room.confidence.mean(axis = 1) <= 0.90)[0]
+
+        next_cols = cols_underexposed[cols_underexposed > self.room.ignoreThis]
+
+        if len(cols_underexposed) == 0 or len(next_cols) == 0:
+            self.points = ["end"]
+            return
+        gotoX = next_cols[0]
+        self.room.ignoreThis = gotoX
+
+        xtarget = min(gotoX * self.room.res + x_sep, self.room.x_dim) #might have to get rid of the x_sep
+        startTop = abs(yinit-self.room.y_dim) > abs(yinit-0)
+        
+            #parametrized
+        if startTop: #even
+            yi, yf = 0, y_max #gets next element form the list
+        else:
+            yi, yf = y_max, 0
+
+
+        if xtarget > self.room.x_dim + 5:
+            self.points = ["end"]
+            return
+
+        self.points = [(xtarget, yi), (xtarget, yf)]
 
     def next(self, tol = 2):
+        if not self.points:
+            return None
         xnow = self.state[8]
         ynow = self.state[10]
 
@@ -123,14 +188,24 @@ class waypoints:
         # if self.points == []:
         #     return fallback
 
+        if self.points == ["end"]:
+            return None
+
         xtarget, ytarget = self.points[0]
 
         if (abs(xnow - xtarget) < tol) and abs(ynow - ytarget) < tol:
-            self.points.pop(0)
-            if self.points == []:
-                return None
             # has reached the desired position
-        return self.points[0]
+            reached = self.points.pop(0)
+            print(f"Reached {int(reached[0])}, {int(reached[1])}")
+            if not self.points:
+                self.replan()
+        return self.points[0] if self.points != ["end"] else None
+
+
+
+
+
+
 
 def body2NED(yaw, pitch, roll, vector_body):
 
@@ -321,7 +396,7 @@ def calcfield(camera_c, height_arg):
 
 
 
-def camera_ft(state_vec, workspace_c, camera_c):
+def camera_ft(state_vec, workspace_c: workspace, camera_c):
     """Camera footprint size and probablility calculator. Rectangular footprint"""
     # Note: do NOT try to factor pitch & roll into implementation.
 
@@ -361,7 +436,7 @@ def camera_ft(state_vec, workspace_c, camera_c):
     
     prb = vis_confidence(xvv, yvv, height, camera_c) #calculates confidence for each cell, a confidence map for the relative frame
 
-
+    
     
     ix = np.rint((x_world) / workspace_c.res).astype(np.int32)
     iy = np.rint((y_world) / workspace_c.res).astype(np.int32)
@@ -369,6 +444,11 @@ def camera_ft(state_vec, workspace_c, camera_c):
     valid = (ix >= 0) & (ix < workspace_c.nx) & (iy >= 0) & (iy < workspace_c.ny) #finds the cells that are valid, so we dont add up a bunch of 0s
 
     np.maximum.at(workspace_c.confidence, (ix[valid], iy[valid]), prb[valid]) # Max fusion, as required by the assignment
+    vf = workspace_c.visualFactor[ix[valid], iy[valid]] 
+    np.maximum.at(workspace_c.confidenceVisFactor, (ix[valid], iy[valid]), prb[valid] * vf) # Accounts for visual factor
+    
+
+    workspace_c.relDist[ix[valid], iy[valid]] = height - workspace_c.zz[ix[valid], iy[valid]]
 
     return halfx #separation for camera
 
@@ -433,8 +513,8 @@ yawd = 0
 
 # I/O, interface with objects
 
-C1 = camera(fovx=81.8, fovy=66, variance=10, zref=15)
-W1 = workspace(240, 180, lambda x : (x*0.04)**2, lambda y : - (y*0.04)**2, 4)
+C1 = camera(fovx=81.8, fovy=66, variance=30, zref=15)
+W1 = workspace(240, 180, "terrain.csv", 2)
 GAINS = gains(kpx=3, kdx=7, kpy=3, kdy=7, kpz=28.013, kdz=14.465, kpyaw=150.0, kdyaw=17.146, kproll=150.0, kdroll=17.146, kppitch=150.0, kdpitch=17.146)
 
 # Initial state estimation uncertainty, initial Sigma
@@ -458,14 +538,12 @@ H[3, 8] = 1   # X-position - Index 8
 H[4, 10] = 1  # Y-position - Index 10
 H[5, 6] = 1   # Z-position - Index 6
 
-dt = 0.01
+dt = 0.05
 
 omegaR = 0
 
-# Values from camera datasheet
-zref = 10 #idk wtf this means, its the designed altitude
-
-durationSeconds = 800
+# idk wtf zref and variance_cam are supposed to be
+durationSeconds = 1500
 
 timeArr = np.arange(0, durationSeconds, dt) # (ti, tf, dt). Makes an array of time values
 
@@ -550,24 +628,54 @@ print(f"Average Confidence: {avg_conf}")
 print(f"Simulation took {total_time} seconds")
 
 
-plt.figure()
 
-plt.contourf(W1.xx, W1.yy, W1.confidence, cmap='plasma')
+plt.figure()
+plt.imshow(W1.confidence.T,
+           extent = (0, W1.x_dim, 0, W1.y_dim),
+           interpolation = 'nearest',
+           origin = 'lower',
+           cmap = 'plasma',
+           aspect = 'equal')
 plt.colorbar(label = 'Confidence')
-plt.axis('scaled')
-plt.title('Confidence Function')
+plt.title('Default Confidence Function')
+plt.xlabel('X-Position')
+plt.ylabel('Y-Position')
+
+
+plt.figure()
+plt.imshow(W1.confidenceVisFactor.T,
+           extent = (0, W1.x_dim, 0, W1.y_dim),
+           interpolation = 'nearest',
+           origin = 'lower',
+           cmap = 'plasma',
+           aspect = 'equal')
+plt.colorbar(label = 'Confidence')
+plt.title('Confidence Function with Visual Factor')
+plt.xlabel('X-Position')
+plt.ylabel('Y-Position')
+
+plt.figure()
+plt.imshow(W1.zz.T,
+           extent = (0,W1.x_dim,0 , W1.y_dim),
+           interpolation = 'nearest',
+           origin = 'lower',
+           cmap = 'viridis',
+           aspect = 'equal')
+plt.colorbar(label = 'Height')
+plt.title('DSM')
+plt.xlabel('X-Position')
+plt.ylabel('Y-Position')
+
+plt.figure()
+plt.imshow(W1.relDist.T,
+           extent = (0,W1.x_dim, 0, W1.y_dim),
+           interpolation = 'nearest',
+           origin = 'lower',
+           cmap = 'magma',
+           aspect = 'equal')
+plt.colorbar(label = 'Difference')
+plt.title('Difference Between Q. and ground')
 plt.xlabel('X-Position')
 plt.ylabel('Y-Position')
 plt.show()
-
-
-# plt.figure() # Terrain Map
-# h = plt.contourf(W1.xx, W1.yy, W1.zz)
-# plt.colorbar(label = 'Z-Position')
-# plt.axis('scaled')
-# plt.title('Discretized Workspace Terrain')
-# plt.xlabel('X-Position')
-# plt.ylabel('Y-Position')
-# plt.savefig('contwrk.png', dpi = 600)
-
 
