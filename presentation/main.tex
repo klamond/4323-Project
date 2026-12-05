@@ -287,53 +287,23 @@
 
 \begin{frame}{Live demonstration}
   \centering
-  \Large \texttt{python3 src/gui.py}
-  \normalsize
-  \vspace{8mm}
-
-  \raggedright
-  \begin{itemize}
-    \item Climb to 35\,m and hold
-    \item EKF: true vs.\ estimated states
-    \item Footprint sweeping the map
-    \item Re-planning closing gaps
-  \end{itemize}
-  \note{
-    Gains and initial conditions can be edited live; inject a large initial
-    offset to show recovery.
-  }
+  \vfill
+  {\Huge Live Demo}
+  \vfill
 \end{frame}
 
 % ---------------------------------------------------------------
-\begin{frame}{Summary \& next steps}
-  \begin{columns}[T]
-    \begin{column}{0.48\textwidth}
-      \textbf{Achieved}
-      \begin{itemize}
-        \item Nested PD flight control
-        \item Entropy-driven re-planning
-        \item Both completion criteria met
-        \item \ntargets/\ntargets{} targets found
-      \end{itemize}
-    \end{column}
-    \begin{column}{0.48\textwidth}
-      \textbf{Next}
-      \begin{itemize}
-        \item Fix tilt chattering
-        \item Full pose-uncertainty propagation
-        \item Look-ahead planning
-      \end{itemize}
-    \end{column}
-  \end{columns}
+\begin{frame}{Summary}
+  \textbf{Achieved}
+  \begin{itemize}
+    \item Nested PD flight control
+    \item Entropy-driven re-planning
+    \item Both completion criteria met
+    \item \ntargets/\ntargets{} targets found
+  \end{itemize}
   \vfill
   \centering
   {\Large Questions?}
-  \note{
-    Next steps detail: propagate the full $p(W^i_t=w)$ through the projection
-    $H$ instead of a scalar derating; choose tracks by maximising $B(d)$ over a
-    horizon instead of greedily; use height above the DSM and roll/pitch in the
-    footprint.
-  }
 \end{frame}
 
 \end{document}
