@@ -4,14 +4,15 @@ import matplotlib.pyplot as plt
 import time
 import itertools as ti
 import pandas as pd
-
+import bisect
+from collections import defaultdict
 # Camera used -> https://www.robotshop.com/products/yahboom-yahboom-usb-industrial-ai-vision-camera-separate-camera?qd=f3c1473128dc16999d6625ff76df9b67
 # Alternative option -> https://iflightrc.shop/products/racecam-mini-night-camera?v_id=variant_01KS6BBN1H4M5PK5X08CNQ18Q9
 
 
 class workspace:
     
-    def __init__(self, x_dim, y_dim, file: str, res): #initialization function
+    def __init__(self, x_dim, y_dim, file: str,objectf : str, res): #initialization function
 
         self.x_dim = x_dim
         self.y_dim = y_dim
@@ -21,6 +22,10 @@ class workspace:
         # All relevant data should be contained in object for easy acess
 
         df = pd.read_csv(file)
+
+        
+
+
         # nx/ny signfies the number of grid cells.
         self.nx = int(x_dim / self.res)
         self.ny = int(y_dim / self.res)
@@ -44,6 +49,16 @@ class workspace:
         self.ignoreThis = 0 # an imaginary line that tells the quadrotor which space has to be traversed
 
         self.initialEntropy = np.sum(self.shannonGrid())
+
+
+        # Objects (or whatever tf we have to find):
+
+        objs = pd.read_csv(objectf, usecols=['class', 'x_m', 'y_m','is_target'])
+
+        self.landmarkfile = [[[snap(0, self.x_dim, self.res, line[i]), line[i]] if i == 1 else [snap(0, self.y_dim, self.res, line[i]), line[i]] if i==2 else line[i] for i in range(len(line))] for line in objs.values.tolist()] #ghetto elif list compenension
+        self.landmarkfound = []
+
+
 
     def shannonGrid(self):
         p = np.clip(self.confidence, 1e-9, 1 - 1e-9)
@@ -408,7 +423,15 @@ def calcfield(camera_c, height_arg):
     field_ydirec = 2*height_arg*np.tan(np.deg2rad(camera_c.fovy)/2)
     return (field_xdirec, field_ydirec)
 
-
+def snap(minimum, maximum, resolution, myVal):
+    myGrid = list(range(minimum, maximum, resolution))
+    v = bisect.bisect_right(myGrid, myVal)
+    if v == 0:
+        return myGrid[0]
+    elif v == len(myGrid):
+        return myGrid[-1]
+    else:
+        return min(myGrid[v-1], myGrid[v], key = lambda gridval: abs(gridval-myVal))
 
 def camera_ft(state_vec, workspace_c: workspace, camera_c, covariance):
     """Camera footprint size and probablility calculator. Rectangular footprint"""
@@ -450,7 +473,7 @@ def camera_ft(state_vec, workspace_c: workspace, camera_c, covariance):
     
     
     pose_mod = 1 / (1 + (covariance[6,6] + covariance[8,8] + covariance [10,10])) #camera pose error propagation
-    prb = vis_confidence(xvv, yvv, height, camera_c) #calculates confidence for each cell, a confidence map for the relative frame
+    prb = vis_confidence(xvv, yvv, height, camera_c) * pose_mod #calculates confidence for each cell, a confidence map for the relative frame
 
     
     
@@ -462,6 +485,20 @@ def camera_ft(state_vec, workspace_c: workspace, camera_c, covariance):
     np.maximum.at(workspace_c.confidence, (ix[valid], iy[valid]), prb[valid]) # Max fusion, as required by the assignment
     vf = workspace_c.visualFactor[ix[valid], iy[valid]] 
     np.maximum.at(workspace_c.confidenceVisFactor, (ix[valid], iy[valid]), prb[valid] * vf) # Accounts for visual factor
+
+
+    flst = workspace_c.landmarkfile
+        
+    workspace_c.landmarkfound = [
+        item for item in flst
+        if workspace_c.confidenceVisFactor[
+            int(item[1][0]/workspace_c.res),int(item[2][0]/workspace_c.res)
+        ] >= 0.8 
+        and item[3] == 1]
+    
+    # Check the confidence at each point in the file list using a list comprehension
+    # Round position and use interger division to see if it is the correct spot
+    # Assume that any point given by the objects private file is valid
     
 
     workspace_c.relDist[ix[valid], iy[valid]] = height - workspace_c.zz[ix[valid], iy[valid]]
@@ -530,7 +567,7 @@ yawd = 0
 # I/O, interface with objects
 
 C1 = camera(fovx=81.8, fovy=66, variance=30, zref=35)
-W1 = workspace(240, 180, "terrain.csv", 2)
+W1 = workspace(240, 180, "terrain.csv", "objects_private.csv", 2)
 GAINS = gains(kpx=3, kdx=7, kpy=3, kdy=7, kpz=28.013, kdz=14.465, kpyaw=150.0, kdyaw=17.146, kproll=150.0, kdroll=17.146, kppitch=150.0, kdpitch=17.146)
 
 # Initial state estimation uncertainty, initial Sigma
@@ -690,11 +727,31 @@ plt.imshow(W1.relDist.T,
            extent = (0,W1.x_dim, 0, W1.y_dim),
            interpolation = 'nearest',
            origin = 'lower',
-           cmap = 'magma',
+           cmap = 'Greys',
            aspect = 'equal')
-plt.colorbar(label = 'Difference')
-plt.title('Difference Between Q. and ground')
+plt.colorbar(label = 'UAV Camera Depth (m)')
+plt.title('Quadrotor Perspective')
 plt.xlabel('X-Position')
 plt.ylabel('Y-Position')
+
+
+mrk = W1.landmarkfound
+statedict = defaultdict(list)
+
+for item in W1.landmarkfound:
+    cls = item[0]                                # hashable class string
+    x_m = item[1][1]                             # original x in metres
+    y_m = item[2][1]                             # original y in metres
+    statedict[cls].append((x_m, y_m))
+
+
+ax = plt.gca()                                   # or use the axes from your imshow figure
+for cls, pts in statedict.items():
+    xs, ys = zip(*pts)                           # unzips list of (x, y) into two tuples
+    ax.scatter(xs, ys, marker='D', label=cls)
+
+ax.legend()
+
 plt.show()
 
+print(W1.landmarkfound)
