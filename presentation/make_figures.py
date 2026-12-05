@@ -139,7 +139,23 @@ def targets_overlay(ax):
 
 
 heat(W1.confidenceVisFactor, "Confidence with land-class visual factor", "confidence",
-     "plasma", "confidence_visfactor.pdf", 0.5, 1.0, targets_overlay)
+     "plasma", "confidence_visfactor.pdf", 0.5, 1.0)
+
+
+# Camera perspective (mirrors the 'Quadrotor Perspective' plot in work.py),
+# with detected targets scattered by class as work.py does
+def found_by_class(ax):
+    by_cls = {}
+    for it in W1.landmarkfound:
+        by_cls.setdefault(it[0], []).append((it[1][1], it[2][1]))
+    for cls, pts in by_cls.items():
+        xs, ys = zip(*pts)
+        ax.scatter(xs, ys, marker="D", label=cls)
+    ax.legend(fontsize=8)
+
+
+heat(W1.relDist, "Quadrotor Perspective", "UAV Camera Depth (m)", "Greys",
+     "perspective.pdf", extra=found_by_class)
 heat(W1.zz, "Digital surface model (DSM)", "height (m)", "viridis", "dsm.pdf")
 
 # 3. Coverage convergence: average confidence / threshold fraction / entropy
