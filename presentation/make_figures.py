@@ -219,7 +219,19 @@ err_xy = np.sqrt((XE[:, 8] - XT[:, 8]) ** 2 + (XE[:, 10] - XT[:, 10]) ** 2)
 track_x = sorted({round(x) for x, _ in turns})
 n_tracks = len(track_x)
 spacing = np.median(np.diff(track_x)) if n_tracks > 1 else 0
+# Altitude step metrics (15 -> 35 m)
+z = XT[:, 6]
+band = 0.02 * abs(zd - 15)
+outside = np.where(np.abs(z - zd) > band)[0]
+z_settle = T[outside[-1] + 1] if len(outside) else 0.0
+z_os = max(0.0, 100 * (z.max() - zd) / (zd - 15))
+k10 = np.argmax(z >= 15 + 0.1 * (zd - 15))
+k90 = np.argmax(z >= 15 + 0.9 * (zd - 15))
+z_rise = T[k90] - T[k10]
 with open(os.path.join(OUT, "results.tex"), "w") as f:
+    f.write(f"\\newcommand{{\\zsettle}}{{{z_settle:.2f}}}\n")
+    f.write(f"\\newcommand{{\\zrise}}{{{z_rise:.2f}}}\n")
+    f.write(f"\\newcommand{{\\zovershoot}}{{{z_os:.1f}}}\n")
     f.write(f"\\newcommand{{\\missiontime}}{{{mission_time:.0f}}}\n")
     f.write(f"\\newcommand{{\\finalconf}}{{{100*final_conf:.1f}}}\n")
     f.write(f"\\newcommand{{\\finalfrac}}{{{100*final_frac:.1f}}}\n")

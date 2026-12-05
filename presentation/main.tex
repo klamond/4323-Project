@@ -18,7 +18,7 @@
 
 \title{Probabilistic Field Coverage with a Flying Camera}
 \subtitle{Milestone 3 --- Information Path Planning \& Mission Completion}
-\author{TEAM MEMBER 1 \and TEAM MEMBER 2 \and TEAM MEMBER 3}  % TODO: fill in names
+\author{William Hache \and Adam Bateman \and Kabil Lamond}
 \institute{ECE 4323 Modern Control Systems, University of New Brunswick --- Instructor: Dr.\ Howard Li}
 \date{December 9, 2026}
 
@@ -26,30 +26,20 @@
 
 \maketitle
 
-% ---------------------------------------------------------------
-\begin{frame}{Outline}
-  \setbeamertemplate{section in toc}[sections numbered]
-  \tableofcontents
-\end{frame}
-
 % ===============================================================
-\section{Problem \& System Recap}
+\section{Overview}
 
 \begin{frame}{Mission}
   \begin{columns}[T]
     \begin{column}{0.52\textwidth}
-      \small
-      \textbf{Goal:} survey a ground workspace with a downward camera on a
-      quadrotor and build a probabilistic confidence map despite pose and
+      \textbf{Goal:} map a ground area with a downward camera, under pose and
       vision uncertainty.
       \medskip
       \begin{itemize}
         \item Workspace $W$: $240 \times 180$\,m, 2\,m cells
               $\Rightarrow N = \ncells$ cells
-        \item Terrain: DSM height, land class, visual factor
         \item 48 ground objects, \alert{\ntargets{} targets} to detect
-        \item Cruise altitude $z_d = 35$\,m, camera FOV $81.8^\circ \times 66^\circ$
-              $\Rightarrow$ footprint $\approx 61 \times 45$\,m
+        \item Altitude 35\,m $\Rightarrow$ footprint $61 \times 45$\,m
       \end{itemize}
     \end{column}
     \begin{column}{0.46\textwidth}
@@ -67,10 +57,10 @@
       blk/.style={draw=navy, thick, rounded corners=2pt, fill=navy!6,
                   minimum height=9mm, minimum width=22mm, align=center, font=\small},
       new/.style={blk, draw=unbred, fill=unbred!8},
-      >={Stealth[length=2.2mm]}, every edge/.style={draw, ->, thick}]
+      >={Stealth[length=2.2mm]}]
     \node[new] (plan) {Entropy\\planner};
-    \node[blk, right=of plan] (outer) {Outer loop\\position PD};
-    \node[blk, right=of outer] (inner) {Inner loop\\attitude/alt PD};
+    \node[new, right=of plan] (outer) {Outer loop\\position PD};
+    \node[new, right=of outer] (inner) {Inner loop\\attitude/alt PD};
     \node[blk, right=of inner] (quad) {Nonlinear\\quadrotor};
     \node[blk, below=12mm of quad] (sens) {IMU + GPS\\(noisy)};
     \node[blk, left=of sens] (ekf) {EKF};
@@ -94,280 +84,250 @@
   \end{tikzpicture}
 
   \vspace{4mm}
-  \small Red blocks are new in Milestone 3. The controller runs on the EKF estimate
-  $\hat X$, not on the true state. $\Delta t = 0.05$\,s.
+  \small Red: new since Milestone 2
 \end{frame}
 
-% ---------------------------------------------------------------
-\begin{frame}{Recap (Milestone 2): flight control \& EKF}
-  \begin{columns}[T]
-    \begin{column}{0.5\textwidth}
-      \centering\includegraphics[height=0.36\textheight]{step_response.pdf}
-      \raggedright\footnotesize
-      \begin{itemize}
-        \item Outer PD: $k_p=3,\ k_d=7$; tilt $\mathrm{sat}(\cdot)$ at 0.3\,rad
-        \item Altitude PD: $k_p=28.0,\ k_d=14.5$
-        \item Attitude PD: $k_p=150,\ k_d=17.1$
-      \end{itemize}
-    \end{column}
-    \begin{column}{0.5\textwidth}
-      \centering\includegraphics[height=0.36\textheight]{ekf_error.pdf}
-      \raggedright\footnotesize
-      \begin{itemize}
-        \item 12-state EKF, numerical Jacobian, Joseph form
-        \item Measures $\phi,\theta,\psi,x,y,z$ ($\sigma = 5$\,cm)
-        \item Horizontal RMS error \alert{\rmsxy\,m}, errors stay inside $\pm3\sigma$
-      \end{itemize}
-    \end{column}
-  \end{columns}
-\end{frame}
+% ===============================================================
+\section{Nested-Loop Flight Controller}
 
-% ---------------------------------------------------------------
-\begin{frame}{Camera model \& pose-uncertainty propagation}
+\begin{frame}{Controller implementation}
   \begin{columns}[T]
     \begin{column}{0.52\textwidth}
-      \footnotesize
-      Visual confidence (vignette $\times$ altitude penalty):
+      \textbf{Outer loop:} position $\to$ tilt reference
       \[
-        P(c^i) = P_{\max}\, e^{-\frac{(x_t^i)^2+(y_t^i)^2}{2\sigma_{cam}^2}}
-        \frac{z_{ref}}{z_{ref}+|z_t-z_{ref}|}
+        a_x = k_{px}(x_d - \hat x) - k_{dx}\dot{\hat x}
       \]
-      $P_{\max}=0.99$, $\sigma^2_{cam}=30$\,m$^2$, $z_{ref}=35$\,m,
-      scaled to $w\in[0.5,1]$.
-
-      \medskip
-      Pose uncertainty from the EKF derates each view:
       \[
-        w = P(c^i)\,\frac{1}{1+\sigma_x^2+\sigma_y^2+\sigma_z^2}
+        \theta_d = \mathrm{sat}\!\left(-\tfrac{\cos\psi\,a_x + \sin\psi\,a_y}{g}\right)
       \]
-
-      Max fusion: $W^i_t = \max(W^i_{t-1},\, w)$ \par\smallskip
-
-      \alert{Key point:} the footprint is $\sim$61\,m wide, but confidence is
-      above 0.95 only in a narrow band near boresight. That band is what sets the
-      track spacing.
+      \textbf{Inner loop:} attitude \& altitude $\to$ $U_{1..4}$
+      \[
+        U_1 = m\big(g - k_{pz}e_z + k_{dz}\dot{\hat z}\big)
+      \]
+      \[
+        U_3 = I_{yy}\big(k_{p\theta}e_\theta - k_{d\theta}\dot{\hat\theta}\big)
+      \]
+      \small $y$, $\phi$ and $\psi$ are analogous; $\mathrm{sat} = \pm0.3$\,rad.
     \end{column}
     \begin{column}{0.46\textwidth}
-      \includegraphics[width=\linewidth]{camera_profile.pdf}
+      \centering
+      \begin{tabular}{@{}lrrrr@{}}
+        \toprule
+        Loop & $k_p$ & $k_d$ & $\omega_n$ & $\zeta$ \\
+        \midrule
+        $x,y$ & 3 & 7 & 1.7 & 2.0 \\
+        $z$ & 28 & 14.5 & 5.3 & 1.4 \\
+        $\phi,\theta,\psi$ & 150 & 17.1 & 12.2 & 0.7 \\
+        \bottomrule
+      \end{tabular}
+
+      \bigskip
+      \raggedright
+      \begin{itemize}
+        \item Attitude loop $7\times$ faster than position
+        \item Runs on EKF estimates
+      \end{itemize}
     \end{column}
   \end{columns}
+  \note{
+    Outer loop: PD on position error gives a desired acceleration; rotate it into
+    the yaw frame and invert the small-angle tilt relation
+    ($\ddot x \approx -g\theta$, $\ddot y \approx g\phi$) to get $\phi_d,\theta_d$.
+    Inner loop: multiplying by $m$ and $I$ cancels the plant gain, so each axis
+    becomes $\ddot e + k_d\dot e + k_p e = 0$, giving
+    $\omega_n=\sqrt{k_p}$, $\zeta=k_d/2\sqrt{k_p}$. Attitude tuned to
+    $\zeta=0.7$; position and altitude overdamped so the drone does not overshoot
+    track ends. Yaw error wrapped with atan2.
+  }
+\end{frame}
+
+% ---------------------------------------------------------------
+\begin{frame}{Controller performance}
+  \begin{columns}[c]
+    \begin{column}{0.62\textwidth}
+      \includegraphics[width=\linewidth]{step_response.pdf}
+    \end{column}
+    \begin{column}{0.36\textwidth}
+      \textbf{Altitude 15 $\to$ 35\,m}
+      \begin{itemize}
+        \item Rise: \zrise\,s
+        \item Settling (2\%): \zsettle\,s
+        \item Overshoot: \zovershoot\,\%
+      \end{itemize}
+      \medskip
+      \alert{Issue:} tilt chatters past the 0.3\,rad limit
+    \end{column}
+  \end{columns}
+  \note{
+    sat only bounds the reference $\theta_d$; the inner loop overshoots and
+    $|\theta|>0.3$ rad about 34\% of the time. Likely fixes: lower $k_{dx}$,
+    low-pass filter the velocity estimate, rate-limit $\theta_d$.
+    EKF horizontal RMS error is \rmsxy\ m.
+  }
 \end{frame}
 
 % ===============================================================
 \section{Task 5: Information-Theoretic Path Planning}
 
 \begin{frame}{Entropy of the confidence map}
-  Each cell is treated as a Bernoulli variable $T^i_t$ with
-  $p = p(T^i_t = 1) = E[W^i_t]$:
-  \[
-    H(T^i_t) = -p\log_2 p - (1-p)\log_2(1-p),
-    \qquad
-    H_{map}(t) = \sum_{i=1}^{N} H(T^i_t)
-  \]
-  \begin{itemize}
-    \item Prior $p = 0.5$ $\Rightarrow$ 1 bit per cell,
-          $H_{map}(0) = \ncells$ bits (maximum uncertainty)
-    \item A camera pass gives information gain
-          $\Delta H = H_{map}(t^-) - H_{map}(t^+)$
-    \item Objective for track spacing $d$:
-          $B(d) = \int \Delta H\big(T_t \mid \tau_d(s)\big)\,ds$
-  \end{itemize}
-  \medskip
-  \textbf{Implementation:} \texttt{workspace.shannonGrid()} computes $H$ per cell;
-  the planner logs the cumulative reduction at every waypoint.
+  \begin{columns}[c]
+    \begin{column}{0.5\textwidth}
+      Each cell: $p = E[W^i_t]$
+      \[
+        H = -p\log_2 p - (1-p)\log_2(1-p)
+      \]
+      \begin{itemize}
+        \item Start: $p = 0.5$, 1 bit per cell
+        \item Each pass removes entropy
+        \item Total reduction: \alert{\entropyred\,\%}
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \includegraphics[width=\linewidth]{entropy.pdf}
+    \end{column}
+  \end{columns}
+  \note{
+    Map entropy is the sum over all \ncells\ cells, so it starts at \ncells\ bits.
+    Objective from the brief: $B(d)=\int \Delta H(T_t\mid\tau_d(s))\,ds$.
+    Entropy falls at a near-constant rate because each track covers a new strip
+    of equal size. The floor is set by $P_{\max}=0.99$ and the pose derating.
+  }
 \end{frame}
 
 % ---------------------------------------------------------------
 \begin{frame}{Adaptive track re-planning}
-  \begin{columns}[T]
+  \begin{columns}[c]
     \begin{column}{0.5\textwidth}
-      \footnotesize
-      \textbf{Greedy, one track at a time} (\texttt{waypoints.replan}):
+      At the end of each track:
       \begin{enumerate}
-        \item At the end of a track, compute each map column's mean confidence
-        \item Columns with mean $\le 0.90$ are \emph{under-exposed}
-        \item Fly to the first under-exposed column ahead of the sweep line
-        \item Start from the nearer edge (boustrophedon)
-        \item None left $\Rightarrow$ mission ends
+        \item Find columns with mean confidence $\le 0.90$
+        \item Fly to the next one
+        \item None left $\Rightarrow$ done
       \end{enumerate}
-      \smallskip
-      Gaps left by drift or turbulence stay below threshold, so the next
-      track lands on them automatically. Spacing comes from the map, not a fixed
-      $d$: it converged to \alert{\trackspacing\,m}, giving \ntracks{} tracks.
+      \medskip
+      Spacing emerges from the map: \alert{\trackspacing\,m}, \ntracks{} tracks
     \end{column}
     \begin{column}{0.48\textwidth}
       \includegraphics[width=\linewidth]{path.pdf}
     \end{column}
   \end{columns}
-\end{frame}
-
-% ---------------------------------------------------------------
-\begin{frame}{Entropy reduction over the mission}
-  \begin{columns}[c]
-    \begin{column}{0.58\textwidth}
-      \includegraphics[width=\linewidth]{entropy.pdf}
-    \end{column}
-    \begin{column}{0.4\textwidth}
-      \begin{itemize}
-        \item Entropy drops at a near-constant rate: each track covers a new,
-              equally sized strip
-        \item Total reduction: \alert{\entropyred\,\%}
-        \item The remaining entropy is the floor set by $P_{\max}=0.99$ and the
-              pose derating: cells cannot reach $p=1$
-      \end{itemize}
-    \end{column}
-  \end{columns}
+  \note{
+    Greedy, one track at a time (waypoints.replan). Each track starts from the
+    nearer edge (boustrophedon). Gaps left by drift or turbulence stay below
+    threshold, so the next track lands on them automatically. The footprint is
+    about 61 m wide, but confidence is above 0.95 only near boresight, which is
+    why spacing is 4 m and not fixed by the footprint.
+  }
 \end{frame}
 
 % ===============================================================
 \section{Task 6: Mission Completion}
 
 \begin{frame}{Probabilistic completion criteria}
-  \begin{columns}[T]
+  \begin{columns}[c]
     \begin{column}{0.5\textwidth}
-      \small
-      \textbf{Threshold criterion}
+      \textbf{Threshold}
       \[
-        \tfrac{1}{N}\,\#\{\, i \mid p(W^i_t \ge w_{thresh}) \ge P_2 \,\} > P_1
+        \tfrac{1}{N}\#\{ i \mid p(W^i_t \ge 0.90) \ge P_2 \} > 0.95
       \]
-      \textbf{Average confidence criterion}
+      \textbf{Average}
       \[
-        \tfrac{1}{N}\textstyle\sum_i E[W^i_t] > w_{avg}
+        \tfrac{1}{N}\textstyle\sum_i E[W^i_t] > 0.95
       \]
-      \textbf{Our settings:} $w_{thresh}=0.90$, $P_1 = 0.95$, $w_{avg}=0.95$.
-
-      \medskip
-      The planner's stop rule (every column mean $> 0.90$) enforces the
-      threshold criterion one column at a time. Both criteria are checked at
-      the end.
     \end{column}
     \begin{column}{0.5\textwidth}
       \includegraphics[width=\linewidth]{coverage_convergence.pdf}
     \end{column}
   \end{columns}
+  \note{
+    Settings: $w_{thresh}=0.90$, $P_1=0.95$, $w_{avg}=0.95$. The planner's stop
+    rule (every column mean above 0.90) enforces the threshold criterion one
+    column at a time; both criteria are checked at the end.
+  }
 \end{frame}
 
 % ---------------------------------------------------------------
 \begin{frame}{Results}
-  \begin{columns}[T]
+  \begin{columns}[c]
     \begin{column}{0.3\textwidth}
       \centering
-      \footnotesize
       \begin{tabular}{@{}lr@{}}
         \toprule
-        Metric & Value \\
-        \midrule
         Mission time & \missiontime\,s \\
-        Tracks flown & \ntracks \\
         Mean confidence & \finalconf\,\% \\
         Cells $\ge 0.90$ & \finalfrac\,\% \\
-        Entropy reduction & \entropyred\,\% \\
-        Targets detected & \nfound/\ntargets \\
-        EKF RMS ($xy$) & \rmsxy\,m \\
+        Targets found & \nfound/\ntargets \\
         \bottomrule
       \end{tabular}
 
       \medskip
-      \raggedright
-      Both completion criteria are met
-      ($\finalconf\% > 95\%$, $\finalfrac\% > 95\%$).
+      \alert{Both criteria met}
     \end{column}
     \begin{column}{0.7\textwidth}
       \includegraphics[width=0.49\linewidth]{confidence_map.pdf}\hfill
       \includegraphics[width=0.49\linewidth]{confidence_visfactor.pdf}
-
-      \footnotesize
-      \textbf{Left:} fused confidence map.
-      \textbf{Right:} map weighted by land-class visual factor (woodland and
-      buildings are harder to see); a target counts as detected when its cell
-      reaches $\ge 0.8$.
     \end{column}
   \end{columns}
+  \note{
+    Left: fused confidence map. Right: map weighted by land-class visual factor
+    (woodland and buildings are harder to see); a target counts as detected when
+    its cell reaches 0.8. Also: \ntracks\ tracks, \entropyred\% entropy
+    reduction, EKF RMS \rmsxy\ m.
+  }
 \end{frame}
 
 % ===============================================================
-\section{Moving Target \& Live Demo}
+\section{Demo \& Conclusion}
 
-\begin{frame}{Moving-target interception}
-  % TODO: replace with real results once src/track.py is implemented.
-  \alert{Status: in progress} (\texttt{src/track.py})
-  \medskip
-
-  \textbf{Scenario:} target moves on the ground at the drone's altitude
-  plane; drone must intercept and keep it in the high-confidence band of the
-  camera.
-  \medskip
-
-  \textbf{Planned approach}
-  \begin{itemize}
-    \item Constant-velocity Kalman filter on target position $(x_g, y_g)$
-          from camera detections
-    \item Lead pursuit: command
-          $x_d = \hat x_g + \hat{\dot x}_g\, t_{go}$,
-          reusing the existing outer/inner PD loops
-    \item Evaluate miss distance and time to intercept
-  \end{itemize}
-\end{frame}
-
-% ---------------------------------------------------------------
 \begin{frame}{Live demonstration}
   \centering
   \Large \texttt{python3 src/gui.py}
   \normalsize
-  \vspace{6mm}
+  \vspace{8mm}
 
-  \begin{columns}[T]
-    \begin{column}{0.45\textwidth}
-      \textbf{What we will show}
-      \begin{itemize}
-        \item Closed-loop stability: climb to 35\,m and hold
-        \item EKF convergence: true vs.\ estimated states
-        \item Footprint sweeping the confidence map
-        \item Adaptive re-planning closing gaps
-      \end{itemize}
-    \end{column}
-    \begin{column}{0.45\textwidth}
-      \textbf{Interactive}
-      \begin{itemize}
-        \item Edit gains, initial conditions and targets live
-        \item Inject a large initial offset to show recovery
-      \end{itemize}
-    \end{column}
-  \end{columns}
-\end{frame}
-
-% ===============================================================
-\section{Discussion}
-
-\begin{frame}{Limitations \& next steps}
+  \raggedright
   \begin{itemize}
-    \item \textbf{Tilt chattering:} saturation limits $\theta_d$ to 0.3\,rad, but the
-          inner loop overshoots. $|\theta| > 0.3$\,rad for about 34\% of the first
-          300\,s. Fix: lower outer $k_d$, filter $\dot x$, or a rate limit on $\theta_d$
-    \item \textbf{Pose uncertainty:} propagated with a scalar derating, not
-          the full distribution $p(W^i_t = w)$ through the projection $H$
-    \item \textbf{Planner is greedy:} it picks the next under-exposed column, not
-          the track that maximises $B(d)$ over a horizon
-    \item \textbf{Terrain relief:} footprint uses altitude above datum, not
-          above the DSM; also no roll/pitch footprint distortion
-    \item \textbf{Moving target:} finish interception for the final report
+    \item Climb to 35\,m and hold
+    \item EKF: true vs.\ estimated states
+    \item Footprint sweeping the map
+    \item Re-planning closing gaps
   \end{itemize}
+  \note{
+    Gains and initial conditions can be edited live; inject a large initial
+    offset to show recovery.
+  }
 \end{frame}
 
 % ---------------------------------------------------------------
-\begin{frame}{Summary}
-  \begin{itemize}
-    \item Full GNC loop: nonlinear quadrotor, nested PD control, 12-state EKF,
-          probabilistic camera, max-fusion map
-    \item \textbf{Task 5:} entropy-driven adaptive lawn-mower;
-          \entropyred\% entropy reduction in \missiontime\,s
-    \item \textbf{Task 6:} mean confidence \finalconf\% $>$ 95\%,
-          \finalfrac\% of cells above 0.90; mission ends on its own
-    \item All \ntargets{} targets detected
-  \end{itemize}
+\begin{frame}{Summary \& next steps}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Achieved}
+      \begin{itemize}
+        \item Nested PD flight control
+        \item Entropy-driven re-planning
+        \item Both completion criteria met
+        \item \ntargets/\ntargets{} targets found
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Next}
+      \begin{itemize}
+        \item Fix tilt chattering
+        \item Full pose-uncertainty propagation
+        \item Look-ahead planning
+      \end{itemize}
+    \end{column}
+  \end{columns}
   \vfill
   \centering
   {\Large Questions?}
+  \note{
+    Next steps detail: propagate the full $p(W^i_t=w)$ through the projection
+    $H$ instead of a scalar derating; choose tracks by maximising $B(d)$ over a
+    horizon instead of greedily; use height above the DSM and roll/pitch in the
+    footprint.
+  }
 \end{frame}
 
 \end{document}
