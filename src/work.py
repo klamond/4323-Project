@@ -471,8 +471,9 @@ def camera_ft(state_vec, workspace_c: workspace, camera_c, covariance):
     x_world = x_rot + x_pos
     y_world = y_rot + y_pos
     
-    
-    pose_mod = 1 / (1 + (covariance[6,6] + covariance[8,8] + covariance [10,10])) #camera pose error propagation
+    sref = 1 #want more than 68% of our estimates to be within 1 meter
+    csum = (covariance[6,6] + covariance[8,8] + covariance [10,10]) #camera pose error propagation
+    pose_mod = np.exp(0.5*csum/sref**2) # 1 is the reference variance (sigma^2 = 1, sigma = 1), .5 taken from the gaussian pdf
     prb = vis_confidence(xvv, yvv, height, camera_c) * pose_mod #calculates confidence for each cell, a confidence map for the relative frame
 
     
